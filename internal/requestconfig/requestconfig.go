@@ -1,12 +1,12 @@
-// File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
-
 package requestconfig
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/zdunecki/openresponses-go/v3/v3/packages/websocket"
 	"io"
 	"math"
 	"math/rand"
@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zdunecki/openresponses-go/v3/v3/internal"
@@ -25,21 +26,51 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// DefaultMaxServerDelay bounds fallback backoff, token exchange, and polling waits.
+const DefaultMaxServerDelay = 8 * time.Second
+
+// defaultMaxRetryAfterDelay is the maximum server-directed retry delay.
+// Delays above this limit stop automatic retries.
+const defaultMaxRetryAfterDelay = 2 * time.Minute
+
 func getDefaultHeaders() map[string]string {
 	return map[string]string{
 		"User-Agent": fmt.Sprintf("OpenAI/Go %s", internal.PackageVersion),
 	}
 }
 
+func encodePathParam(value string) string {
+	switch value {
+	case ".":
+		return "%2E"
+	case "..":
+		return "%2E%2E"
+	}
+	return url.PathEscape(value)
+}
+
+// FormatPath escapes path parameters and inserts them into a request path.
+func FormatPath(format string, params ...string) string {
+	args := make([]any, len(params))
+	for i, param := range params {
+		args[i] = encodePathParam(param)
+	}
+	return fmt.Sprintf(format, args...)
+}
+
 func getNormalizedOS() string {
-	switch runtime.GOOS {
+	return normalizeOS(runtime.GOOS)
+}
+
+func normalizeOS(goos string) string {
+	switch goos {
 	case "ios":
 		return "iOS"
 	case "android":
 		return "Android"
 	case "darwin":
 		return "MacOS"
-	case "window":
+	case "windows":
 		return "Windows"
 	case "freebsd":
 		return "FreeBSD"
@@ -48,7 +79,7 @@ func getNormalizedOS() string {
 	case "linux":
 		return "Linux"
 	default:
-		return fmt.Sprintf("Other:%s", runtime.GOOS)
+		return fmt.Sprintf("Other:%s", goos)
 	}
 }
 
@@ -85,10 +116,106 @@ type RequestOption interface {
 type RequestOptionFunc func(*RequestConfig) error
 type PreRequestOptionFunc func(*RequestConfig) error
 
+// requestFinalizer is an internal extension point for provider integrations
+// that must inspect the fully configured request and install middleware after
+// all client- and method-level options have been applied.
+type requestFinalizer func(*RequestConfig) error
+
+type requestFinalizerOption struct {
+	finalize func(*RequestConfig) error
+}
+
+// noRetryError marks deterministic request setup or policy failures that
+// cannot be fixed by replaying the same request. It deliberately remains an
+// internal implementation detail so public error strings and wrapping stay
+// unchanged.
+type noRetryError struct {
+	err error
+}
+
+func (e *noRetryError) Error() string { return e.err.Error() }
+func (e *noRetryError) Unwrap() error { return e.err }
+func (e *noRetryError) noRetry()      {}
+
+// WithNoRetryError marks err as deterministic for the generic request retry
+// loop while preserving its message and unwrap chain. This function is
+// internal API and may change without notice.
+func WithNoRetryError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &noRetryError{err: err}
+}
+
+func (o requestFinalizerOption) Apply(cfg *RequestConfig) error {
+	cfg.finalizers = append(cfg.finalizers, o.finalize)
+	return nil
+}
+
+// WithRequestFinalizer registers an internal provider finalizer. Finalizers run
+// after every RequestOption has been applied and before request security is
+// selected. This keeps provider authentication closest to the wire, including
+// when callers add method-level middleware.
+//
+// This function is internal API and may change without notice.
+func WithRequestFinalizer(finalize func(*RequestConfig) error) RequestOption {
+	return requestFinalizerOption{finalize: finalize}
+}
+
+type environmentDefaultsDisabledOption []RequestOption
+
+func (opts environmentDefaultsDisabledOption) Apply(cfg *RequestConfig) error {
+	return cfg.Apply(opts...)
+}
+
+// WithEnvironmentDefaultsDisabled marks a provider-owned client that must not
+// inherit ambient OPENAI_* configuration. The regular transport defaults still
+// apply.
+//
+// This function is internal API and may change without notice.
+func WithEnvironmentDefaultsDisabled(opts ...RequestOption) RequestOption {
+	return environmentDefaultsDisabledOption(append([]RequestOption(nil), opts...))
+}
+
+// EnvironmentDefaultsDisabled reports whether opts contains the internal
+// provider marker returned by WithEnvironmentDefaultsDisabled.
+func EnvironmentDefaultsDisabled(opts ...RequestOption) bool {
+	for _, opt := range opts {
+		switch opt := opt.(type) {
+		case environmentDefaultsDisabledOption:
+			return true
+		case optionLayer:
+			if EnvironmentDefaultsDisabled(opt...) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s RequestOptionFunc) Apply(r *RequestConfig) error    { return s(r) }
 func (s PreRequestOptionFunc) Apply(r *RequestConfig) error { return s(r) }
 
 func NewRequestConfig(ctx context.Context, method string, u string, body any, dst any, opts ...RequestOption) (*RequestConfig, error) {
+	started := time.Now()
+	cfg, err := newRequestConfig(ctx, method, u, body, dst, opts...)
+	if err != nil {
+		if f, _ := completionOption(opts); f != nil {
+			newCallObservation().finish(ctx, f, started, err)
+		}
+		return nil, err
+	}
+	if cfg.onCallFinished != nil {
+		cfg.started = started
+	}
+	return cfg, nil
+}
+
+func newRequestConfig(ctx context.Context, method string, u string, body any, dst any, opts ...RequestOption) (*RequestConfig, error) {
+	if err := validateRequestReference(u); err != nil {
+		return nil, err
+	}
+
 	var reader io.Reader
 
 	contentType := "application/json"
@@ -122,7 +249,13 @@ func NewRequestConfig(ctx context.Context, method string, u string, body any, ds
 		}
 		params := q.Encode()
 		if params != "" {
-			u = u + "?" + params
+			parsed, _ := url.Parse(u)
+			if parsed.RawQuery != "" {
+				parsed.RawQuery = parsed.RawQuery + "&" + params
+				u = parsed.String()
+			} else {
+				u = u + "?" + params
+			}
 		}
 	}
 	if body, ok := body.([]byte); ok {
@@ -172,10 +305,31 @@ func NewRequestConfig(ctx context.Context, method string, u string, body any, ds
 		Body:       reader,
 	}
 	cfg.ResponseBodyInto = dst
+	cfg.Security = Security{
+		BearerAuth:      true,
+		AdminAPIKeyAuth: true,
+	}
 	err = cfg.Apply(opts...)
 	if err != nil {
 		return nil, err
 	}
+
+	// Provider finalizers intentionally run after every regular option so they
+	// can sign the final URL, headers, and serialized body on each attempt.
+	for _, finalizer := range cfg.finalizers {
+		if err := finalizer(&cfg); err != nil {
+			return nil, err
+		}
+	}
+
+	// This must run after `cfg.Apply(...)` above so we know which specific security scheme to add
+	if err := cfg.configureCredentialTransport(); err != nil {
+		if body, ok := cfg.Body.(io.Closer); ok {
+			_ = body.Close()
+		}
+		return nil, err
+	}
+	ApplySecurity(cfg)
 
 	// This must run after `cfg.Apply(...)` above in case the request timeout gets modified. We also only
 	// apply our own logic for it if it's still "0" from above. If it's not, then it was deleted or modified
@@ -202,11 +356,25 @@ type HTTPDoer interface {
 // Editing the variables inside RequestConfig directly is unstable api. Prefer
 // composing the RequestOption instead if possible.
 type RequestConfig struct {
-	MaxRetries     int
-	RequestTimeout time.Duration
-	Context        context.Context
-	Request        *http.Request
-	BaseURL        *url.URL
+	onRetry                    OnRetry
+	onCallFinished             OnCallFinished
+	started                    time.Time
+	WebSocketRecovery          websocket.RecoveryOptions
+	MaxRetries                 int
+	MaxRetryDelay              time.Duration
+	RequestTimeout             time.Duration
+	Context                    context.Context
+	Request                    *http.Request
+	BaseURL                    *url.URL
+	endpointSelector           string
+	endpointProvider           string
+	configuredProviderEndpoint string
+	dataResidencyEndpoint      bool
+	authentication             authenticationState
+	cloneError                 error
+	queryChanges               map[string]bool
+	requireSecureTransport     bool
+	allowLoopbackHTTP          bool
 	// DefaultBaseURL will be used if BaseURL is not explicitly overridden using
 	// WithBaseURL.
 	DefaultBaseURL *url.URL
@@ -214,9 +382,13 @@ type RequestConfig struct {
 	HTTPClient     *http.Client
 	Middlewares    []middleware
 	APIKey         string
+	AdminAPIKey    string
 	Organization   string
 	Project        string
 	WebhookSecret  string
+	finalizers     []requestFinalizer
+	// Configure which security scheme(s) should be enabled for this request
+	Security Security
 	// If ResponseBodyInto not nil, then we will attempt to deserialize into
 	// ResponseBodyInto. If Destination is a []byte, then it will return the body as
 	// is.
@@ -241,9 +413,14 @@ func applyMiddleware(middleware middleware, next middlewareNext) middlewareNext 
 	}
 }
 
-func shouldRetry(req *http.Request, res *http.Response) bool {
+func shouldRetry(req *http.Request, res *http.Response, err error) bool {
 	// If there is no way to recover the Body, then we shouldn't retry.
-	if req.Body != nil && req.GetBody == nil {
+	if !requestBodyReplayable(req) {
+		return false
+	}
+
+	var deterministic interface{ noRetry() }
+	if errors.As(err, &deterministic) {
 		return false
 	}
 
@@ -268,9 +445,16 @@ func shouldRetry(req *http.Request, res *http.Response) bool {
 		res.StatusCode >= http.StatusInternalServerError
 }
 
-func parseRetryAfterHeader(resp *http.Response) (time.Duration, bool) {
+func requestBodyReplayable(request *http.Request) bool {
+	return request.Body == nil || request.Body == http.NoBody || request.GetBody != nil
+}
+
+func parseRetryAfterHeader(resp *http.Response, maxDelay time.Duration) (delay time.Duration, source string, exceedsLimit bool) {
 	if resp == nil {
-		return 0, false
+		return 0, "", false
+	}
+	if maxDelay <= 0 {
+		maxDelay = defaultMaxRetryAfterDelay
 	}
 
 	type retryData struct {
@@ -287,12 +471,12 @@ func parseRetryAfterHeader(resp *http.Response) (time.Duration, bool) {
 	// the headers are listed in order of preference
 	retries := []retryData{
 		{
-			header: "Retry-After-Ms",
+			header: "retry-after-ms",
 			units:  time.Millisecond,
 			custom: nop,
 		},
 		{
-			header: "Retry-After",
+			header: "retry-after",
 			units:  time.Second,
 
 			// retry-after values are expressed in either number of
@@ -312,15 +496,37 @@ func parseRetryAfterHeader(resp *http.Response) (time.Duration, bool) {
 		if v == "" {
 			continue
 		}
-		if retryAfter, err := strconv.ParseFloat(v, 64); err == nil {
-			return time.Duration(retryAfter * float64(retry.units)), true
+		retryAfter, err := strconv.ParseFloat(v, 64)
+		if errors.Is(err, strconv.ErrRange) && math.IsInf(retryAfter, 1) {
+			// Numeric overflow is an excessive delay, not a missing header.
+			return 0, retry.header, true
+		}
+		if err == nil {
+			if math.IsNaN(retryAfter) || math.IsInf(retryAfter, 0) || retryAfter < 0 {
+				continue
+			}
+			maximum := float64(maxDelay) / float64(retry.units)
+			if retryAfter > maximum {
+				return 0, retry.header, true
+			}
+			if retryAfter == maximum {
+				// Avoid overflowing time.Duration when maxDelay is its largest value.
+				return maxDelay, retry.header, false
+			}
+			return time.Duration(retryAfter * float64(retry.units)), retry.header, false
 		}
 		if d, ok := retry.custom(v); ok {
-			return d, true
+			if d <= 0 {
+				return 0, retry.header, false
+			}
+			if d > maxDelay {
+				return 0, retry.header, true
+			}
+			return d, retry.header, false
 		}
 	}
 
-	return 0, false
+	return 0, "", false
 }
 
 // isBeforeContextDeadline reports whether the non-zero Time t is
@@ -358,26 +564,85 @@ func (b *bodyWithTimeout) Close() error {
 	return err
 }
 
-func retryDelay(res *http.Response, retryCount int) time.Duration {
-	// If the API asks us to wait a certain amount of time (and it's a reasonable amount),
-	// just do what it says.
-
-	if retryAfterDelay, ok := parseRetryAfterHeader(res); ok && 0 <= retryAfterDelay && retryAfterDelay < time.Minute {
-		return retryAfterDelay
-	}
-
-	maxDelay := 8 * time.Second
-	delay := time.Duration(0.5 * float64(time.Second) * math.Pow(2, float64(retryCount)))
-	if delay > maxDelay {
-		delay = maxDelay
-	}
-
-	jitter := rand.Int63n(int64(delay / 4))
-	delay -= time.Duration(jitter)
-	return delay
+// closeOnceReadCloser lets Execute clean up bodies when middleware returns an
+// error before reaching the transport, without double-closing bodies that a
+// transport has already closed.
+type closeOnceReadCloser struct {
+	io.ReadCloser
+	once sync.Once
+	err  error
 }
 
-func (cfg *RequestConfig) Execute() (err error) {
+func (b *closeOnceReadCloser) Close() error {
+	b.once.Do(func() {
+		b.err = b.ReadCloser.Close()
+	})
+	return b.err
+}
+
+// retryDelay returns the retry wait, its source and whether another attempt is allowed.
+func retryDelay(res *http.Response, retryCount int, maxDelay time.Duration) (time.Duration, string, bool) {
+	if retryAfterDelay, source, exceedsLimit := parseRetryAfterHeader(res, maxDelay); source != "" {
+		return retryAfterDelay, source, !exceedsLimit
+	}
+
+	if maxDelay <= 0 {
+		maxDelay = DefaultMaxServerDelay
+	}
+
+	backoff := 0.5 * float64(time.Second) * math.Pow(2, float64(retryCount))
+	var delay time.Duration
+	if math.IsInf(backoff, 0) || backoff >= float64(maxDelay) {
+		delay = maxDelay
+	} else {
+		delay = time.Duration(backoff)
+	}
+
+	if jitterRange := int64(delay / 4); jitterRange > 0 {
+		delay -= time.Duration(rand.Int63n(jitterRange))
+	}
+	return delay, "backoff", true
+}
+
+// WaitForDelay waits for delay to elapse or for ctx to be cancelled, whichever
+// happens first. The timer is always released before returning.
+func WaitForDelay(ctx context.Context, delay time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (cfg *RequestConfig) Execute() error {
+	if cfg.onRetry == nil && cfg.onCallFinished == nil {
+		return cfg.execute(nil)
+	}
+	started := cfg.started
+	cfg.started = time.Time{} // Subsequent pages start their own clocks.
+	if started.IsZero() {
+		started = time.Now()
+	}
+	observation := newCallObservation()
+	err := cfg.execute(observation)
+	if cfg.onCallFinished != nil {
+		observation.finish(cfg.Context, cfg.onCallFinished, started, err)
+	}
+	return err
+}
+
+func (cfg *RequestConfig) execute(observation *callObservation) (err error) {
+	if cfg.cloneError != nil {
+		return cfg.cloneError
+	}
 	if cfg.BaseURL == nil {
 		if cfg.DefaultBaseURL != nil {
 			cfg.BaseURL = cfg.DefaultBaseURL
@@ -399,10 +664,11 @@ func (cfg *RequestConfig) Execute() (err error) {
 			cfg.Request.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
 			cfg.Request.Body, _ = cfg.Request.GetBody()
 		case *bytes.Reader:
-			cfg.Request.ContentLength = int64(body.Len())
+			snapshot := *body
+			cfg.Request.ContentLength = int64(snapshot.Len())
 			cfg.Request.GetBody = func() (io.ReadCloser, error) {
-				_, err := body.Seek(0, 0)
-				return io.NopCloser(body), err
+				reader := snapshot
+				return io.NopCloser(&reader), nil
 			}
 			cfg.Request.Body, _ = cfg.Request.GetBody()
 		default:
@@ -414,21 +680,17 @@ func (cfg *RequestConfig) Execute() (err error) {
 		}
 	}
 
-	handler := cfg.HTTPClient.Do
-	if cfg.CustomHTTPDoer != nil {
-		handler = cfg.CustomHTTPDoer.Do
-	}
-	for i := len(cfg.Middlewares) - 1; i >= 0; i -= 1 {
-		handler = applyMiddleware(cfg.Middlewares[i], handler)
-	}
+	var rejected rejectedBodies
+	handler := cfg.newHTTPHandler(&rejected, observation)
 
 	// Don't send the current retry count in the headers if the caller modified the header defaults.
 	shouldSendRetryCount := cfg.Request.Header.Get("X-Stainless-Retry-Count") == "0"
 
 	var res *http.Response
+	parent := cfg.Request.Context()
 	var cancel context.CancelFunc
 	for retryCount := 0; retryCount <= cfg.MaxRetries; retryCount += 1 {
-		ctx := cfg.Request.Context()
+		ctx := parent
 		if cfg.RequestTimeout != time.Duration(0) && isBeforeContextDeadline(time.Now().Add(cfg.RequestTimeout), ctx) {
 			ctx, cancel = context.WithTimeout(ctx, cfg.RequestTimeout)
 			defer func() {
@@ -439,21 +701,65 @@ func (cfg *RequestConfig) Execute() (err error) {
 			}()
 		}
 
+		// Nested calls can inherit a request context from caller middleware.
+		// Shadow its marker even if the nested client has no observer.
+		var authRetry *authenticationRetry
+		if cfg.onRetry != nil {
+			authRetry = &authenticationRetry{results: make(authenticationResults)}
+		}
+		if authRetry != nil || authenticationRetryFrom(ctx) != nil {
+			ctx = context.WithValue(ctx, authenticationRetryKey{}, authRetry)
+		}
 		req := cfg.Request.Clone(ctx)
+		if req.Body != nil && req.Body != http.NoBody {
+			req.Body = &closeOnceReadCloser{ReadCloser: req.Body}
+		}
 		if shouldSendRetryCount {
 			req.Header.Set("X-Stainless-Retry-Count", strconv.Itoa(retryCount))
 		}
 
+		attemptBody := req.Body
 		res, err = handler(req)
-		if ctx != nil && ctx.Err() != nil {
-			return ctx.Err()
+		authResults := authRetry.take()
+		rejected.finishAttempt(err, req.Body, attemptBody)
+		// An expired attempt can still retry while the caller's context is live.
+		var delay time.Duration
+		var retry bool
+		var source, reason string
+		contextErr := parent.Err()
+		canRetry := retryCount < cfg.MaxRetries
+		retryable := contextErr == nil && (canRetry || observation != nil) && shouldRetry(cfg.Request, res, err)
+		if canRetry && retryable {
+			delay, source, retry = retryDelay(res, retryCount, cfg.MaxRetryDelay)
 		}
-		if !shouldRetry(cfg.Request, res) || retryCount >= cfg.MaxRetries {
+		if observation != nil {
+			observation.response(res)
+			switch {
+			case retry:
+				if cfg.onRetry != nil {
+					reason = retryReason(ctx, res, err, authResults)
+				}
+			case canRetry && retryable:
+				observation.StopReason = "retry_delay_exceeded"
+			case err != nil || res != nil && res.StatusCode >= 400:
+				observation.stopped(requestBodyReplayable(cfg.Request), retryable)
+			}
+		}
+		if !retry {
+			if contextErr == nil {
+				contextErr = ctx.Err()
+			}
+			if contextErr != nil {
+				if res != nil && res.Body != nil {
+					_ = res.Body.Close()
+				}
+				return contextErr
+			}
 			break
 		}
 
 		// Prepare next request and wait for the retry delay
-		if cfg.Request.GetBody != nil {
+		if cfg.Request.Body != nil && cfg.Request.Body != http.NoBody && cfg.Request.GetBody != nil {
 			cfg.Request.Body, err = cfg.Request.GetBody()
 			if err != nil {
 				return err
@@ -461,19 +767,21 @@ func (cfg *RequestConfig) Execute() (err error) {
 		}
 
 		// Can't actually refresh the body, so we don't attempt to retry here
-		if cfg.Request.GetBody == nil && cfg.Request.Body != nil {
+		if !requestBodyReplayable(cfg.Request) {
 			break
 		}
 
 		// Close the response body before retrying to prevent connection leaks
 		if res != nil && res.Body != nil {
-			res.Body.Close()
+			_ = res.Body.Close()
 		}
 
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(retryDelay(res, retryCount)):
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+		if waitErr := observation.wait(parent, cfg, reason, source, delay); waitErr != nil {
+			return waitErr
 		}
 	}
 
@@ -494,10 +802,10 @@ func (cfg *RequestConfig) Execute() (err error) {
 	}
 
 	if res.StatusCode >= 400 {
-		contents, err := io.ReadAll(res.Body)
-		res.Body.Close()
-		if err != nil {
-			return err
+		contents, readErr := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		if readErr != nil {
+			return readErr
 		}
 
 		// If there is an APIError, re-populate the response body so that debugging
@@ -514,6 +822,16 @@ func (cfg *RequestConfig) Execute() (err error) {
 		return &aerr
 	}
 
+	if cfg.ResponseBodyInto == nil && cfg.ResponseInto == nil {
+		// No caller owns this body. Close without reading so an unexpected body
+		// cannot delay a successful no-result operation. The deferred cancel
+		// releases the request timeout in this scope.
+		if res.Body != nil {
+			_ = res.Body.Close()
+		}
+		return nil
+	}
+
 	_, intoCustomResponseBody := cfg.ResponseBodyInto.(**http.Response)
 	if cfg.ResponseBodyInto == nil || intoCustomResponseBody {
 		// We aren't reading the response body in this scope, but whoever is will need the
@@ -527,7 +845,7 @@ func (cfg *RequestConfig) Execute() (err error) {
 	}
 
 	contents, err := io.ReadAll(res.Body)
-	res.Body.Close()
+	_ = res.Body.Close()
 	if err != nil {
 		return fmt.Errorf("error reading response body: %w", err)
 	}
@@ -573,33 +891,32 @@ func ExecuteNewRequest(ctx context.Context, method string, u string, body any, d
 	return cfg.Execute()
 }
 
-func (cfg *RequestConfig) Clone(ctx context.Context) *RequestConfig {
-	if cfg == nil {
-		return nil
-	}
-	req := cfg.Request.Clone(ctx)
-	var err error
-	if req.Body != nil {
-		req.Body, err = req.GetBody()
-	}
-	if err != nil {
-		return nil
-	}
-	new := &RequestConfig{
-		MaxRetries:     cfg.MaxRetries,
-		RequestTimeout: cfg.RequestTimeout,
-		Context:        ctx,
-		Request:        req,
-		BaseURL:        cfg.BaseURL,
-		HTTPClient:     cfg.HTTPClient,
-		Middlewares:    cfg.Middlewares,
-		APIKey:         cfg.APIKey,
-		Organization:   cfg.Organization,
-		Project:        cfg.Project,
-		WebhookSecret:  cfg.WebhookSecret,
-	}
+func (cfg *RequestConfig) SetHeader(key, value string) {
+	cfg.recordOptionHeader(key, value, headerSet)
+	cfg.Request.Header.Set(key, value)
+	cfg.authentication.recordHeader(key)
+}
 
-	return new
+func (cfg *RequestConfig) AddHeader(key, value string) {
+	cfg.recordOptionHeader(key, value, headerAdd)
+	cfg.Request.Header.Add(key, value)
+	cfg.authentication.recordHeader(key)
+}
+
+func (cfg *RequestConfig) DelHeader(key string) {
+	cfg.recordOptionHeader(key, "", headerDelete)
+	cfg.Request.Header.Del(key)
+	cfg.authentication.recordHeader(key)
+}
+
+func (cfg *RequestConfig) SetAPIKey(value string) {
+	cfg.APIKey = value
+	cfg.authentication.recordAPIKey()
+}
+
+func (cfg *RequestConfig) SetAdminAPIKey(value string) {
+	cfg.AdminAPIKey = value
+	cfg.authentication.recordAdminAPIKey()
 }
 
 func (cfg *RequestConfig) Apply(opts ...RequestOption) error {
@@ -620,15 +937,28 @@ func (cfg *RequestConfig) Apply(opts ...RequestOption) error {
 // Only request option functions of type [PreRequestOptionFunc] are applied.
 func PreRequestOptions(opts ...RequestOption) (RequestConfig, error) {
 	cfg := RequestConfig{}
+	err := applyPreRequestOptions(&cfg, opts)
+	return cfg, err
+}
+
+func applyPreRequestOptions(cfg *RequestConfig, opts []RequestOption) error {
 	for _, opt := range opts {
-		if opt, ok := opt.(PreRequestOptionFunc); ok {
-			err := opt.Apply(&cfg)
-			if err != nil {
-				return cfg, err
+		switch opt := opt.(type) {
+		case PreRequestOptionFunc:
+			if err := opt.Apply(cfg); err != nil {
+				return err
+			}
+		case optionLayer:
+			if err := applyPreRequestOptions(cfg, opt); err != nil {
+				return err
+			}
+		case environmentDefaultsDisabledOption:
+			if err := applyPreRequestOptions(cfg, opt); err != nil {
+				return err
 			}
 		}
 	}
-	return cfg, nil
+	return nil
 }
 
 // WithDefaultBaseURL returns a RequestOption that sets the client's default Base URL.
@@ -643,4 +973,79 @@ func WithDefaultBaseURL(baseURL string) RequestOption {
 		r.DefaultBaseURL = u
 		return nil
 	})
+}
+
+type Security struct {
+	BearerAuth      bool
+	AdminAPIKeyAuth bool
+}
+
+type authCredentialPreference int
+
+const (
+	authCredentialPreferenceNone authCredentialPreference = iota
+	authCredentialPreferenceBearer
+	authCredentialPreferenceAdmin
+)
+
+func WithSecurity(security Security) RequestOption {
+	return RequestOptionFunc(func(r *RequestConfig) error {
+		r.Security = security
+		return nil
+	})
+}
+
+// WithBearerAuthSecurity() should only be used within a method, not provided to at
+// the client-level.
+func WithBearerAuthSecurity() RequestOption {
+	return RequestOptionFunc(func(r *RequestConfig) error {
+		r.Security = Security{
+			BearerAuth:      true,
+			AdminAPIKeyAuth: false,
+		}
+		return nil
+	})
+}
+
+// WithAdminAPIKeyAuthSecurity() should only be used within a method, not provided
+// to at the client-level.
+func WithAdminAPIKeyAuthSecurity() RequestOption {
+	return RequestOptionFunc(func(r *RequestConfig) error {
+		r.Security = Security{
+			BearerAuth:      false,
+			AdminAPIKeyAuth: true,
+		}
+		return nil
+	})
+}
+
+// WithBearerAuthPreference() should only be used when a request supports multiple
+// auth schemes and has no endpoint-specific security preference.
+func WithBearerAuthPreference() RequestOption {
+	return RequestOptionFunc(func(r *RequestConfig) error {
+		r.authentication.preference = authCredentialPreferenceBearer
+		return nil
+	})
+}
+
+func ApplySecurity(r RequestConfig) {
+	if key := r.staticBearerKey(); key != "" {
+		r.Request.Header.Set("Authorization", "Bearer "+key)
+	}
+}
+
+func (r *RequestConfig) staticBearerKey() string {
+	if r.authentication.headerOverride {
+		return ""
+	}
+	if r.authentication.preference == authCredentialPreferenceBearer && r.Security.BearerAuth && r.APIKey != "" {
+		return r.APIKey
+	}
+	if r.Security.AdminAPIKeyAuth && r.AdminAPIKey != "" {
+		return r.AdminAPIKey
+	}
+	if r.Security.BearerAuth {
+		return r.APIKey
+	}
+	return ""
 }
