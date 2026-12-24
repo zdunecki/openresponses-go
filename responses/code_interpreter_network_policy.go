@@ -1,0 +1,13 @@
+package responses
+
+// ToolCodeInterpreterContainerCodeInterpreterToolAutoNetworkPolicyUnion is the
+// network policy used by the auto container variant of a Code Interpreter tool.
+type ToolCodeInterpreterContainerCodeInterpreterToolAutoNetworkPolicyUnion = ResponseToolSearchOutputItemParamToolCodeInterpreterContainerCodeInterpreterToolAutoNetworkPolicyUnionResp
+
+// ToolCodeInterpreterContainerCodeInterpreterToolAutoNetworkPolicyUnionParam is the
+// network policy parameter used by the auto container variant of a Code Interpreter tool.
+type ToolCodeInterpreterContainerCodeInterpreterToolAutoNetworkPolicyUnionParam = ResponseToolSearchOutputItemParamToolCodeInterpreterContainerCodeInterpreterToolAutoNetworkPolicyUnion
+
+// ToolDefinitionCodeInterpreterContainerCodeInterpreterToolAutoNetworkPolicyUnion
+// reuses the auto container network policy in a configuration update.
+type ToolDefinitionCodeInterpreterContainerCodeInterpreterToolAutoNetworkPolicyUnion = ToolCodeInterpreterContainerCodeInterpreterToolAutoNetworkPolicyUnion
