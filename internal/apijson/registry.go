@@ -14,6 +14,13 @@ type UnionVariant struct {
 
 var unionRegistry = map[reflect.Type]unionEntry{}
 var unionVariants = map[reflect.Type]any{}
+var nullableDiscriminators = map[reflect.Type]bool{}
+
+// RegisterNullableDiscriminator allows a variant to match an explicit
+// null tag. Optional tags alone allow omission, not null.
+func RegisterNullableDiscriminator[T any]() {
+	nullableDiscriminators[reflect.TypeFor[T]()] = true
+}
 
 type unionEntry struct {
 	discriminatorKey string
@@ -21,16 +28,18 @@ type unionEntry struct {
 }
 
 func Discriminator[T any](value any) UnionVariant {
-	var zero T
 	return UnionVariant{
 		TypeFilter:         gjson.JSON,
 		DiscriminatorValue: value,
-		Type:               reflect.TypeOf(zero),
+		Type:               reflect.TypeFor[T](),
 	}
 }
 
 func RegisterUnion[T any](discriminator string, variants ...UnionVariant) {
-	typ := reflect.TypeOf((*T)(nil)).Elem()
+	registerUnion(reflect.TypeFor[T](), discriminator, variants)
+}
+
+func registerUnion(typ reflect.Type, discriminator string, variants []UnionVariant) {
 	unionRegistry[typ] = unionEntry{
 		discriminatorKey: discriminator,
 		variants:         variants,
